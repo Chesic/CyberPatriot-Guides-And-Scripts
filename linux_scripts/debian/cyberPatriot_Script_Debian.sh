@@ -694,7 +694,7 @@ password_policy() {
         log "Updated ${login_defs}."
     fi
     local hash_method="SHA512"
-    grep -qE "${UNIX_PW_LINE}.*yescrypt" "${common_pw}" && hash_method="YESCRYPT"
+    grep -qE '^ENCRYPT_METHOD[[:space:]]+YESCRYPT' "${login_defs}" && hash_method="YESCRYPT"
     echo ""
     echo "Will set: UMASK 027 (new files not readable by everyone), ENCRYPT_METHOD ${hash_method} (strong password hash)"
     if confirm "Apply these to ${login_defs}?"; then
@@ -980,7 +980,7 @@ apt_source_lines() {
 }
 
 is_official_repo() {
-    grep -qiE '//([a-z0-9-]+\.)*(ubuntu\.com|debian\.org|linuxmint\.com)(/|[[:space:]]|$)|//[^ /]*mirror' <<< "$1"
+    grep -qiE '//([a-z0-9-]+\.)*(ubuntu\.com|debian\.org|linuxmint\.com|canonical\.com)(/|[[:space:]]|$)|//[^ /]*mirror[^ /]*/[^ ]*(ubuntu|debian|linuxmint)' <<< "$1"
 }
 
 review_apt_sources() {
@@ -1010,7 +1010,12 @@ review_apt_sources() {
             n="${rest%%:*}"
             line="${rest#*:}"
             if [[ "${file}" == /etc/apt/sources.list.d/* ]]; then
-                [[ -f "${file}" ]] && mv -- "${file}" "${file}.disabled" && log "Disabled apt source file ${file}."
+                [[ -f "${file}" ]] || continue
+                echo "  ${file} contains:"
+                grep -vE '^[[:space:]]*(#|$)' "${file}" | sed 's/^/     /'
+                if confirm "  Disable the whole file (renamed to .disabled)?"; then
+                    mv -- "${file}" "${file}.disabled" && log "Disabled apt source file ${file}."
+                fi
             else
                 backup_file "${file}"
                 sed -i "${n}s/^/# disabled by cyberpatriot script: /" "${file}" && log "Disabled apt source line: ${line}"
@@ -1330,7 +1335,11 @@ kernel_hardening() {
         set_sysctl_value net.ipv6.conf.default.disable_ipv6 1
         set_sysctl_value net.ipv6.conf.lo.disable_ipv6 1
     fi
-    sysctl --system >/dev/null && log "Applied sysctl settings from ${SYSCTL_CONF}."
+    if sysctl --system >/dev/null; then
+        log "Applied sysctl settings from ${SYSCTL_CONF}."
+    else
+        log "Applied sysctl settings from ${SYSCTL_CONF} (some could not be applied, see the messages above)."
+    fi
 }
 
 verify_kernel() {
@@ -1461,17 +1470,18 @@ test_and_reload() {
             systemctl is-active --quiet "${service}" 2>/dev/null && log "Reloaded ${name}." \
                 || echo "  ${name} is not running. Check: systemctl status ${service}"
         fi
-    else
-        echo "  ${name} configuration test FAILED. Putting the old files back."
-        for file in "$@"; do
-            restore_latest_backup "${file}"
-        done
+        return 0
     fi
+    echo "  ${name} configuration test FAILED. Putting the old files back."
+    for file in "$@"; do
+        restore_latest_backup "${file}"
+    done
+    return 1
 }
 
 harden_apache() {
     local sec="/etc/apache2/conf-available/security.conf" main="/etc/apache2/apache2.conf" key
-    local -a changed=()
+    local -a changed=() turned_off=()
     echo ""
     echo "--- Apache ---"
     [[ -f "${sec}" ]] || sec="${main}"
@@ -1487,13 +1497,22 @@ harden_apache() {
     if confirm "Turn off automatic file listings (Options -Indexes on /var/www, disable mod_autoindex and mod_status)?"; then
         backup_file "${main}"
         changed+=("${main}")
-        sed -i -E '/<Directory \/var\/www\/?>/,/<\/Directory>/ s/^([[:space:]]*)Options[[:space:]].*/\1Options -Indexes +FollowSymLinks/' "${main}"
+        # Only the Indexes option is removed; the other options on the line stay as they were.
+        sed -i -E '/<Directory \/var\/www\/?>/,/<\/Directory>/ {
+            s/([[:space:]])\+Indexes([[:space:]]|$)/\1-Indexes\2/
+            /^[[:space:]]*Options[[:space:]]/ { /[[:space:]][-+][A-Za-z]/! s/[[:space:]]Indexes([[:space:]]|$)/\1/ }
+            s/^([[:space:]]*Options)[[:space:]]*$/\1 None/
+        }' "${main}"
         for key in autoindex status; do
-            a2dismod -f "${key}" >/dev/null 2>&1
+            apache2ctl -M 2>/dev/null | grep -q "${key}_module" && a2dismod -f "${key}" >/dev/null 2>&1 && turned_off+=("${key}")
         done
-        log "Turned off Apache directory listings."
+        log "Turned off Apache directory listings (modules turned off: ${turned_off[*]:-none})."
     fi
-    ((${#changed[@]} > 0)) && test_and_reload Apache "apache2ctl configtest" apache2 "${changed[@]}"
+    if ((${#changed[@]} > 0)) && ! test_and_reload Apache "apache2ctl configtest" apache2 "${changed[@]}"; then
+        for key in "${turned_off[@]}"; do
+            a2enmod "${key}" >/dev/null 2>&1 && echo "  Turned ${key} back on."
+        done
+    fi
 }
 
 harden_nginx() {
@@ -1504,15 +1523,17 @@ harden_nginx() {
     confirm "Hide the Nginx version (server_tokens off) and turn off file listings (autoindex off)?" || return
     backup_file "${main}"
     changed+=("${main}")
-    if grep -qE '^[[:space:]]*#?[[:space:]]*server_tokens' "${main}"; then
-        sed -i -E 's/^([[:space:]]*)#?[[:space:]]*server_tokens.*/\1server_tokens off;/' "${main}"
+    if grep -qE '^[[:space:]]*server_tokens' "${main}"; then
+        sed -i -E 's/^([[:space:]]*)server_tokens[[:space:]]+[a-z]+;/\1server_tokens off;/' "${main}"
+    elif grep -qE '^[[:space:]]*#[[:space:]]*server_tokens' "${main}"; then
+        sed -i -E '0,/^([[:space:]]*)#[[:space:]]*server_tokens.*/s//\1server_tokens off;/' "${main}"
     else
         sed -i -E '0,/^[[:space:]]*http[[:space:]]*\{/s//&\n\tserver_tokens off;/' "${main}"
     fi
     while IFS= read -r file; do
         [[ "${file}" == "${main}" ]] || { backup_file "${file}"; changed+=("${file}"); }
-        sed -i -E 's/autoindex[[:space:]]+on/autoindex off/' "${file}"
-    done < <(grep -rlE 'autoindex[[:space:]]+on' /etc/nginx 2>/dev/null | grep -v '\.bak\.')
+        sed -i -E 's/autoindex[[:space:]]+on/autoindex off/; s/server_tokens[[:space:]]+on/server_tokens off/' "${file}"
+    done < <(grep -rlE 'autoindex[[:space:]]+on|server_tokens[[:space:]]+on' /etc/nginx 2>/dev/null | grep -v '\.bak\.')
     log "Set server_tokens off and autoindex off for Nginx."
     test_and_reload Nginx "nginx -t" nginx "${changed[@]}"
 }
@@ -1673,6 +1694,17 @@ harden_postgres() {
     fi
 }
 
+# Samba ignores case and the last copy of a setting wins, so every copy is removed first.
+set_samba_global() {
+    local conf="$1" key="$2" value="$3"
+    sed -i -E "/^[[:space:]]*${key// /[[:space:]]+}[[:space:]]*=/Id" "${conf}"
+    if grep -qiE '^[[:space:]]*\[global\]' "${conf}"; then
+        sed -i -E "0,/^[[:space:]]*\[global\]/I s//&\n   ${key} = ${value}/" "${conf}"
+    else
+        printf '[global]\n   %s = %s\n' "${key}" "${value}" | cat - "${conf}" > "${conf}.tmp" && mv "${conf}.tmp" "${conf}"
+    fi
+}
+
 harden_samba() {
     local conf="/etc/samba/smb.conf" share names name
     local -a changed=()
@@ -1685,11 +1717,11 @@ harden_samba() {
     if confirm "Block guest access and old SMB1 (map to guest = never, usershare allow guests = no, restrict anonymous = 2, server min protocol = SMB2)?"; then
         backup_file "${conf}"
         changed+=("${conf}")
-        set_ini_value "${conf}" global "map to guest" never
-        set_ini_value "${conf}" global "restrict anonymous" 2
-        set_ini_value "${conf}" global "usershare allow guests" no
-        set_ini_value "${conf}" global "server min protocol" SMB2
-        sed -i -E 's/^([[:space:]]*)(guest ok|public)[[:space:]]*=[[:space:]]*yes/\1\2 = no/I' "${conf}"
+        set_samba_global "${conf}" "map to guest" never
+        set_samba_global "${conf}" "restrict anonymous" 2
+        set_samba_global "${conf}" "usershare allow guests" no
+        set_samba_global "${conf}" "server min protocol" SMB2
+        sed -i -E 's/^([[:space:]]*)(guest[[:space:]]+ok|guest[[:space:]]+only|public)[[:space:]]*=[[:space:]]*(yes|true|1)[[:space:]]*$/\1\2 = no/I' "${conf}"
         log "Blocked Samba guest access and SMB1 in ${conf}."
     fi
     if confirm "Remove a share the README doesn't need?"; then
@@ -1697,6 +1729,7 @@ harden_samba() {
         if [[ -n "${share}" ]] && grep -qiF "[${share}]" "${conf}"; then
             ((${#changed[@]})) || { backup_file "${conf}"; changed+=("${conf}"); }
             awk -v sec="[${share,,}]" '
+                BEGIN { gsub(/[[:space:]]/, "", sec) }
                 /^[[:space:]]*\[/ { line = tolower($0); gsub(/[[:space:]]/, "", line); skip = (line == sec) }
                 !skip' "${conf}" > "${conf}.tmp" && mv "${conf}.tmp" "${conf}"
             log "Removed Samba share [${share}]."
@@ -1801,7 +1834,9 @@ verify_server_hardening() {
         apache2ctl -M 2>/dev/null | grep -q autoindex_module && warn "Apache file listing module (autoindex) enabled" || pass "Apache autoindex off"
     fi
     if [[ -f /etc/nginx/nginx.conf ]]; then
-        grep -rqsE '^[[:space:]]*server_tokens[[:space:]]+off' /etc/nginx/nginx.conf && pass "Nginx server_tokens off" || warn "Nginx shows its version"
+        grep -qsE '^[[:space:]]*server_tokens[[:space:]]+off' /etc/nginx/nginx.conf \
+            && ! grep -rqsE '^[[:space:]]*server_tokens[[:space:]]+on' /etc/nginx --exclude='*.bak.*' \
+            && pass "Nginx server_tokens off" || warn "Nginx shows its version"
         grep -rqsE '^[[:space:]]*autoindex[[:space:]]+on' /etc/nginx --exclude='*.bak.*' && warn "Nginx autoindex on somewhere" || pass "Nginx autoindex off"
     fi
     while IFS= read -r ini; do
@@ -1812,12 +1847,12 @@ verify_server_hardening() {
         ((file)) || pass "${ini} hardened"
     done < <(php_ini_files)
     if [[ -n "$(mysql_conf)" ]] && { command -v mysqld >/dev/null 2>&1 || command -v mariadbd >/dev/null 2>&1; }; then
-        value=$(grep -rhsE '^[[:space:]]*bind-address' /etc/mysql | tail -1 | awk -F= '{gsub(/[[:space:]]/, "", $2); print $2}')
+        value=$(grep -rhsE '^[[:space:]]*bind-address' /etc/mysql --exclude='*.bak.*' | tail -1 | awk -F= '{gsub(/[[:space:]]/, "", $2); print $2}')
         [[ "${value}" == "127.0.0.1" || "${value}" == "localhost" ]] && pass "Database only listens locally" \
             || warn "Database listens on ${value:-all addresses} (fine only if the README needs remote access)"
     fi
     if [[ -f /etc/samba/smb.conf ]] && command -v testparm >/dev/null 2>&1; then
-        testparm -s 2>/dev/null | grep -qiE 'map to guest = bad|guest ok = yes|usershare allow guests = yes|min protocol = (NT1|LANMAN|CORE)' \
+        testparm -s 2>/dev/null | grep -qiE 'map to guest = bad|guest (ok|only) = yes|usershare allow guests = yes|min protocol = (NT1|LANMAN|CORE)' \
             && warn "Samba allows guests or SMB1" || pass "Samba guest access and SMB1 blocked"
     fi
     if firefox_installed; then
@@ -2220,8 +2255,10 @@ find_risky_suid() {
     local f
     find / /home /tmp /var/tmp /dev/shm -xdev -type f \( -perm -4000 -o -perm -2000 \) 2>/dev/null | sort -u \
         | while IFS= read -r f; do
-            if [[ "$(basename "${f}")" =~ ^(${GTFO_BINS})$ || "${f}" =~ ^/(tmp|var/tmp|dev/shm|home|root)/ ]]; then
+            if [[ "${f}" =~ ^/(tmp|var/tmp|dev/shm|home|root)/ ]]; then
                 echo "${f}"
+            elif [[ "$(basename "${f}")" =~ ^(${GTFO_BINS})$ ]]; then
+                [[ -u "${f}" || "$(stat -c %G "${f}")" == "root" ]] && echo "${f}"
             fi
         done
 }
@@ -2281,19 +2318,20 @@ find_user_units() {
 
 review_apt_hooks() {
     local rec file n text found=1
-    local -a disabled=()
+    local -a asked=()
     while IFS= read -r rec <&3; do
         file="${rec%%:*}"
         n="${rec#*:}"
         text="${n#*:}"
         n="${n%%:*}"
         found=0
-        [[ " ${disabled[*]} " == *" ${file} "* ]] && continue
+        [[ " ${asked[*]} " == *" ${file} "* ]] && continue
         echo "  !! ${file} line ${n}: ${text}"
         if ! pkg_owner "${file}" >/dev/null; then
+            asked+=("${file}")
+            grep -nE -- "${APT_HOOK_RE}" "${file}" | grep -v "^${n}:" | sed -E 's/^([0-9]+):/     also line \1: /'
             if confirm "     No package installed this file. Disable the whole file (renamed to .disabled)?"; then
                 mv -- "${file}" "${file}.disabled" && log "Disabled APT hook file ${file}."
-                disabled+=("${file}")
             fi
         elif confirm "     Disable this line (it is kept as a comment)?"; then
             keep_copy "${file}"
@@ -2333,6 +2371,7 @@ persistence_check() {
     echo ""
     echo "--- 2. Fake commands and PATH changes in shell startup files ---"
     if review_line_findings find_shell_hijacks; then
+        echo "  If a disabled line started a function (name() {), delete the rest of it with nano."
         echo "  Close and reopen terminals for the change to apply."
     else
         echo "  None found."
