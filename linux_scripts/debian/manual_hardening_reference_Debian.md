@@ -37,11 +37,14 @@ gives commands to copy. Section numbers match the hardening script's menu.
   - [4.2 SSH](#42-ssh)
   - [4.3 Kernel Settings (sysctl)](#43-kernel-settings-sysctl)
   - [4.4 FTP Server (vsftpd)](#44-ftp-server-vsftpd)
+  - [4.5 USB and Automount](#45-usb-and-automount)
+  - [4.6 Server and App Hardening](#46-server-and-app-hardening)
 - [5. Software and Services](#5-software-and-services)
   - [5.1 Services](#51-services)
   - [5.2 Prohibited Software](#52-prohibited-software)
   - [5.3 Games](#53-games)
   - [5.4 Backdoors](#54-backdoors)
+  - [5.5 Persistence Checks](#55-persistence-checks)
 - [6. Files](#6-files)
   - [6.1 Media Files](#61-media-files)
   - [6.2 Cron Jobs](#62-cron-jobs)
@@ -89,12 +92,12 @@ Work top to bottom. Each step links to its commands.
 6. Sudo rules (`NOPASSWD`) → [1.4](#14-sudo-rules)
 7. Firewall → [4.1](#41-firewall)
 8. Unneeded services, hacking tools, games → [5.1](#51-services) · [5.2](#52-prohibited-software) · [5.3](#53-games)
-9. Backdoors and cron jobs → [5.4](#54-backdoors) · [6.2](#62-cron-jobs)
+9. Backdoors, persistence tricks and cron jobs → [5.4](#54-backdoors) · [5.5](#55-persistence-checks) · [6.2](#62-cron-jobs)
 10. Password rules and lockout → [2.1](#21-password-ages) · [2.2](#22-password-length-history-and-blank-passwords) · [2.3](#23-account-lockout)
-11. Harden critical services (SSH, FTP) → [4.2](#42-ssh) · [4.4](#44-ftp-server-vsftpd)
+11. Harden critical services (SSH, FTP, web, database, Samba, Firefox) → [4.2](#42-ssh) · [4.4](#44-ftp-server-vsftpd) · [4.6](#46-server-and-app-hardening)
 12. Kernel settings → [4.3](#43-kernel-settings-sysctl)
 13. Media files, file permissions → [6.1](#61-media-files) · [6.3](#63-file-permissions)
-14. Login screen → [2.4](#24-login-screen)
+14. Login screen, USB and automount → [2.4](#24-login-screen) · [4.5](#45-usb-and-automount)
 15. Auditing and scans → [7. Auditing](#7-auditing-and-malware)
 16. Check your work → [Appendix A](#appendix-a-check-your-work)
 
@@ -135,6 +138,8 @@ cut -d: -f3 /etc/passwd | sort | uniq -d                 # duplicate UIDs (shoul
 cut -d: -f3 /etc/group  | sort | uniq -d                 # duplicate GIDs (should be empty)
 awk -F: '$3>0 && $3<1000 && $7 ~ /sh$/ {print $1, $7}' /etc/passwd   # system accounts with a shell
 sudo usermod -s /usr/sbin/nologin <account>              # take that shell away
+getent group root shadow disk docker lxd                 # these groups give root-level access
+sudo deluser <user> <group>                              # Decide: remove anyone the README doesn't make an admin
 sudo passwd -l root                                      # lock root: ONLY after `sudo whoami` works for an admin
 ```
 
@@ -174,6 +179,8 @@ sudo visudo -c                         # check everything parses
 ```
 
 Change `ALL=(ALL) NOPASSWD: ALL` → `ALL=(ALL) ALL`. Delete any `Defaults !authenticate` line.
+Rules for a single user (e.g. `jonas ALL=(ALL) /usr/bin/vim`) or a group other than `%sudo`/`%admin`
+are suspicious: delete them unless the README needs them.
 
 [↑ Contents](#contents)
 
@@ -202,6 +209,20 @@ SYSLOG_SG_ENAB  yes
 ```bash
 sudo chage -M 90 -m 10 -W 7 <user>
 sudo chage -l <user>                   # check
+```
+
+Two more `login.defs` lines:
+```
+UMASK           027
+ENCRYPT_METHOD  YESCRYPT
+```
+`UMASK 027`: new files aren't readable by other users. `ENCRYPT_METHOD`: strong password hash.
+
+Disable accounts 30 days after their password expires:
+
+```bash
+sudo nano /etc/default/useradd         # set: INACTIVE=30   (not EXPIRE)
+sudo chage -I 30 <user>                # same for an existing user
 ```
 
 ### 2.2 Password Length, History and Blank Passwords
@@ -334,11 +355,19 @@ deb https://security.debian.org/debian-security bookworm-security main
 
 ```bash
 sudo apt update
-sudo apt full-upgrade -y
+sudo apt full-upgrade -y                    # same as dist-upgrade
 sudo apt install --only-upgrade <package>   # one program, e.g. firefox-esr, chromium, openssh-server
 ```
 
 If apt asks about a changed config file, keeping the local version is usually safest.
+
+**Planted repositories and keys.** A source that isn't an official Debian server can install malware with updates.
+
+```bash
+grep -rhE '^[^#]*(deb |URIs:)' /etc/apt/sources.list /etc/apt/sources.list.d/
+ls /etc/apt/trusted.gpg.d /etc/apt/keyrings                                     # signing keys
+sudo mv /etc/apt/sources.list.d/<file> /etc/apt/sources.list.d/<file>.disabled   # Decide: disable one
+```
 
 **Automatic updates**
 
@@ -375,6 +404,9 @@ sudo ufw allow ftp                  # Decide: only if FTP is a critical service
 sudo ufw default deny incoming
 sudo ufw default allow outgoing
 sudo ufw enable
+sudo ufw logging on
+sudo ufw status numbered            # rules with numbers
+sudo ufw delete <number>            # Decide: remove a rule the README doesn't need (e.g. port 23)
 sudo ufw status verbose
 ```
 
@@ -401,6 +433,9 @@ HostbasedAuthentication no
 PermitUserEnvironment no
 UsePAM yes
 PasswordAuthentication yes
+LogLevel VERBOSE
+ClientAliveInterval 300
+ClientAliveCountMax 2
 ```
 
 The **first** value sshd reads wins, and files in `/etc/ssh/sshd_config.d/` are read first.
@@ -442,6 +477,17 @@ net.ipv4.tcp_syn_retries = 5
 net.ipv4.tcp_syncookies = 1
 net.ipv4.tcp_rfc1337 = 1
 kernel.randomize_va_space = 2
+net.ipv4.conf.default.accept_source_route = 0
+net.ipv4.conf.default.log_martians = 1
+net.ipv4.icmp_ignore_bogus_error_responses = 1
+kernel.dmesg_restrict = 1
+kernel.kptr_restrict = 2
+kernel.sysrq = 0
+fs.suid_dumpable = 0
+fs.protected_hardlinks = 1
+fs.protected_symlinks = 1
+fs.protected_fifos = 2
+fs.protected_regular = 2
 ```
 
 **Decide:** only if the README doesn't need IPv6, also add:
@@ -457,6 +503,12 @@ Bad values can be planted in other files too. Find and fix them, then apply:
 sudo grep -rn 'randomize_va_space\|syncookies\|ip_forward' /etc/sysctl.conf /etc/sysctl.d/ 2>/dev/null
 sudo sysctl --system
 sysctl kernel.randomize_va_space net.ipv4.tcp_syncookies net.ipv4.ip_forward   # check
+```
+
+Old anti-spoofing setting from many checklists (harmless): `sudo nano /etc/host.conf` and add
+```
+nospoof on
+multi on
 ```
 
 ### 4.4 FTP Server (vsftpd)
@@ -490,6 +542,103 @@ chroot_local_user=YES
 sudo systemctl restart vsftpd
 systemctl status vsftpd                  # must say active (running)
 ```
+
+### 4.5 USB and Automount
+**Why:** USB drives can bring in malware. **Decide:** only if the README doesn't need USB drives.
+
+```bash
+echo 'install usb-storage /bin/false' | sudo tee /etc/modprobe.d/usb-storage.conf   # block USB storage
+gsettings set org.gnome.desktop.media-handling automount false                      # GNOME (run as the user)
+gsettings set org.gnome.desktop.media-handling autorun-never true
+gsettings set org.cinnamon.desktop.media-handling automount false                   # Cinnamon
+gsettings set org.mate.media-handling automount false                               # MATE
+```
+
+### 4.6 Server and App Hardening
+**Why:** a server the README needs must stay running, but locked down.
+**Decide:** only for software the README needs. Test the config before restarting, never stop a critical service.
+
+**Apache:** `sudo nano /etc/apache2/conf-available/security.conf`
+```
+ServerTokens Prod
+ServerSignature Off
+TraceEnable Off
+```
+In `/etc/apache2/apache2.conf`, inside `<Directory /var/www/>`, change `Options Indexes FollowSymLinks` to `Options -Indexes +FollowSymLinks`.
+```bash
+sudo a2dismod -f autoindex status        # no automatic file listings or status page
+sudo apache2ctl configtest               # must say Syntax OK
+sudo systemctl reload apache2
+```
+
+**Nginx:** `sudo nano /etc/nginx/nginx.conf`, inside `http { }` add `server_tokens off;`. Change any `autoindex on;` to `autoindex off;`.
+```bash
+sudo grep -rn 'autoindex on' /etc/nginx
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+**PHP:** edit each web `php.ini` (`ls /etc/php/*/apache2/php.ini /etc/php/*/fpm/php.ini`):
+```
+expose_php = Off
+display_errors = Off
+log_errors = On
+allow_url_fopen = Off
+allow_url_include = Off
+disable_functions = exec,shell_exec,system,passthru,popen,proc_open,pcntl_exec
+file_uploads = Off
+```
+`file_uploads = Off` only if the site doesn't need uploads. Then `sudo systemctl restart apache2` (or `php*-fpm`).
+
+**MySQL / MariaDB:** `sudo nano /etc/mysql/mysql.conf.d/mysqld.cnf` (MariaDB: `/etc/mysql/mariadb.conf.d/50-server.cnf`), under `[mysqld]`:
+```
+bind-address = 127.0.0.1
+local-infile = 0
+```
+`bind-address` only if the README doesn't need remote database access.
+```bash
+sudo mysql -e "SELECT User, Host FROM mysql.user"    # empty User = anonymous, Host % = from anywhere
+sudo mysql -e "DROP USER ''@'localhost'"              # remove an anonymous account
+sudo mysql_secure_installation                         # root password, no anonymous users, no test database
+sudo systemctl restart mysql                           # MariaDB: sudo systemctl restart mariadb
+```
+
+**PostgreSQL:** in `/etc/postgresql/<version>/main/postgresql.conf` set `listen_addresses = 'localhost'`.
+In `pg_hba.conf`, change `trust` (no password) to `scram-sha-256` (`peer` on `local` lines). Then `sudo systemctl restart postgresql`.
+
+**Samba:** `sudo nano /etc/samba/smb.conf`, under `[global]`:
+```
+map to guest = never
+usershare allow guests = no
+restrict anonymous = 2
+server min protocol = SMB2
+```
+Change `guest ok = yes` / `public = yes` to `no`. Delete share sections the README doesn't need.
+```bash
+sudo pdbedit -L                  # Samba users
+sudo smbpasswd -x <user>         # remove a Samba user
+sudo testparm -s                 # check the config
+sudo systemctl restart smbd
+```
+
+**Firefox:** `sudo mkdir -p /etc/firefox/policies && sudo nano /etc/firefox/policies/policies.json`
+(Debian ESR also reads `/usr/lib/firefox-esr/distribution/policies.json`):
+```json
+{
+  "policies": {
+    "PopupBlocking": { "Default": true },
+    "HttpsOnlyMode": "enabled",
+    "OfferToSaveLogins": false,
+    "DisableTelemetry": true,
+    "Preferences": {
+      "xpinstall.whitelist.required": { "Value": true, "Status": "locked" },
+      "browser.safebrowsing.malware.enabled": { "Value": true, "Status": "locked" },
+      "browser.safebrowsing.phishing.enabled": { "Value": true, "Status": "locked" }
+    }
+  }
+}
+```
+Restart Firefox and check `about:policies`. By hand instead: Settings → Privacy & Security → block pop-ups,
+warn when sites install add-ons, HTTPS-Only Mode, block dangerous and deceptive content, don't ask to save passwords.
 
 [↑ Contents](#contents)
 
@@ -562,6 +711,60 @@ sudo rm <script>                                         # 3. delete the script
 sudo apt purge <package>                                 # 4. remove the tool, e.g. netcat-traditional
 ```
 
+### 5.5 Persistence Checks
+**Why:** hidden tricks that keep an attacker's access after the obvious things are fixed.
+
+**PAM backdoors** (anyone can log in):
+```bash
+grep -rn 'pam_permit\|pam_exec' /etc/pam.d/                # 'sufficient pam_permit.so' on an auth line = backdoor
+sudo nano /etc/pam.d/<file>                                  # delete that line
+sudo dpkg --verify libpam-modules libpam-modules-bin         # output = PAM program files were replaced
+sudo apt install --reinstall libpam-modules libpam-modules-bin libpam-runtime
+```
+
+**Fake commands** (e.g. `alias sudo=` that steals your password):
+```bash
+grep -nE 'alias (sudo|su|passwd|apt)=|PATH=.*(/tmp|:\.)|LD_PRELOAD' /etc/bash.bashrc /etc/profile /etc/profile.d/* /root/.bashrc /home/*/.bashrc /home/*/.profile
+```
+Delete the bad line with `sudo nano <file>`.
+
+**SUID programs that give a root shell** (e.g. SUID `find`, `vim`, `python`, `bash`):
+```bash
+sudo find / -xdev -perm -4000 -type f 2>/dev/null      # look for find, vim, nano, bash, python, perl, less, cp, tar
+sudo chmod u-s <file>
+```
+
+**File capabilities** (`cap_setuid` on `python3` = instant root):
+```bash
+sudo getcap -r / 2>/dev/null        # normal: ping with cap_net_raw
+sudo setcap -r <file>               # remove
+```
+
+**Library preloading** (rootkit trick):
+```bash
+cat /etc/ld.so.preload              # should be missing or empty
+sudo truncate -s 0 /etc/ld.so.preload
+```
+
+**Locked files** (your fixes won't save):
+```bash
+lsattr /etc/passwd /etc/shadow /etc/group /etc/sudoers /etc/hosts /etc/ssh/sshd_config   # an 'i' = locked
+sudo chattr -i <file>
+```
+
+**APT hooks** (a command runs every time apt runs):
+```bash
+grep -rn 'Invoke\|Pre-Install-Pkgs' /etc/apt/apt.conf.d/
+dpkg -S <file>                      # "no path found" = not from a package
+sudo mv /etc/apt/apt.conf.d/<file> /etc/apt/apt.conf.d/<file>.disabled
+```
+
+**Login scripts and per-user services:**
+```bash
+ls /etc/update-motd.d /etc/profile.d /etc/systemd/user /home/*/.config/systemd/user
+dpkg -S <file>                      # remove files no package owns, after checking what they do
+```
+
 [↑ Contents](#contents)
 
 ---
@@ -592,6 +795,14 @@ sudo crontab -e -u <user>                        # edit: delete just the bad lin
 cat /etc/rc.local                                # runs at boot
 ```
 
+Clear `rc.local` if it runs anything: `sudo nano /etc/rc.local` and leave only `exit 0`.
+
+Only let listed users schedule jobs:
+
+```bash
+echo root | sudo tee /etc/cron.allow /etc/at.allow     # add other allowed users on new lines
+```
+
 **Red flags:** `nc`, `ncat`, `netcat`, `socat`, `bash -i`, `/dev/tcp/`, `curl … | sh`, `wget … | sh`, `python -c`, `base64 -d`, scripts in `/tmp` or `/dev/shm`.
 
 ### 6.3 File Permissions
@@ -602,11 +813,16 @@ cat /etc/rc.local                                # runs at boot
 | `/etc/passwd`, `/etc/group` | `644 root:root` | `sudo chmod 644 <file>` |
 | `/etc/shadow`, `/etc/gshadow` | `640 root:shadow` | `sudo chmod 640 <file> && sudo chown root:shadow <file>` |
 | `/etc/sudoers` | `440 root:root` | `sudo chmod 440 /etc/sudoers` |
+| `/etc/ssh/sshd_config` | `600 root:root` | `sudo chmod 600 /etc/ssh/sshd_config` |
+| `/boot/grub/grub.cfg` | `600 root:root` | `sudo chmod 600 /boot/grub/grub.cfg` |
+| `/tmp`, `/var/tmp` | `1777` (sticky) | `sudo chmod 1777 /tmp /var/tmp` |
+| `/home/<user>` | `750` | `sudo chmod 750 /home/<user>` |
 
 ```bash
 stat -c '%a %U:%G %n' /etc/passwd /etc/group /etc/shadow /etc/gshadow /etc/sudoers
+ls -ld /home/* /tmp /var/tmp                                         # homes drwxr-x---, /tmp drwxrwxrwt
 sudo find /etc -type f -perm -0002                                   # world-writable (should be none)
-sudo find / -xdev -type f -perm -4000 2>/dev/null | grep -vE '^/(usr/)?(s?bin|lib)'   # odd SUID programs
+sudo find / -xdev -type f -perm -4000 2>/dev/null | grep -vE '^/(usr/)?(s?bin|lib)'   # odd SUID programs (see 5.5)
 ```
 
 [↑ Contents](#contents)
@@ -628,6 +844,8 @@ sudo grep 'Failed password' /var/log/auth.log
 sudo grep 'COMMAND=' /var/log/auth.log    # every sudo command
 sudo grep -E 'useradd|usermod|userdel|groupadd|passwd' /var/log/auth.log
 ls -l /etc/passwd /etc/shadow /etc/group /etc/sudoers   # when they last changed
+sudo tail -n 20 /root/.bash_history /home/*/.bash_history   # last commands each user ran
+ls -l /root/.bash_history /home/*/.bash_history         # '-> /dev/null' = history is being hidden
 ```
 
 No `/var/log/auth.log`? Use `sudo journalctl | grep sudo`, or install it: `sudo apt install rsyslog`.
@@ -692,6 +910,7 @@ sudo apt install rsyslog && sudo systemctl enable --now rsyslog   # text logs (a
 | chkrootkit | Rootkits (malware that hides itself) |
 | Lynis | Weak settings across the whole system |
 | debsums | Program files changed after install (replaced binaries) |
+| rkhunter | Rootkits and replaced system programs |
 
 ```bash
 sudo apt install clamav && sudo systemctl stop clamav-freshclam && sudo freshclam
@@ -699,6 +918,8 @@ sudo clamscan -r -i /home
 sudo apt install chkrootkit && sudo chkrootkit
 sudo apt install lynis && sudo lynis audit system      # read Warnings and Suggestions at the end
 sudo apt install debsums && sudo debsums -c             # no output = nothing changed
+sudo apt install rkhunter && sudo rkhunter --update
+sudo rkhunter --check --sk --rwo                        # warnings only; some are normal, research each
 ```
 
 [↑ Contents](#contents)
@@ -745,6 +966,12 @@ grep -v '^#' /etc/apt/sources.list                       # main, -updates, -secu
 apt list --upgradable                                    # empty
 cat /etc/apt/apt.conf.d/20auto-upgrades
 stat -c '%a %n' /etc/shadow /etc/passwd /etc/sudoers     # 640 644 440
+grep -E '^(UMASK|ENCRYPT_METHOD)' /etc/login.defs        # 027, YESCRYPT
+sudo ufw status verbose | grep Logging                   # on
+grep -rn 'sufficient.*pam_permit' /etc/pam.d/            # nothing
+cat /etc/ld.so.preload 2>/dev/null                       # nothing
+sudo getcap -r / 2>/dev/null | grep -i setuid            # nothing
+apache2ctl -S 2>/dev/null; sudo testparm -s 2>/dev/null | grep -i guest   # if installed
 systemctl is-active <critical-service>                   # active, for every README service
 ```
 
@@ -812,6 +1039,11 @@ systemctl is-active <critical-service>                   # active, for every REA
 | `log_martians = 1` | Log packets with impossible addresses |
 | `icmp_echo_ignore_broadcasts = 1` | Ignore broadcast pings (Smurf attack) |
 | `tcp_max_syn_backlog`, `tcp_synack_retries`, `tcp_syn_retries` | More SYN-flood resistance |
+| `kernel.dmesg_restrict = 1`, `kernel.kptr_restrict = 2` | Hide kernel messages and memory addresses from normal users |
+| `kernel.sysrq = 0` | Turn off the magic SysRq keyboard commands |
+| `fs.suid_dumpable = 0` | SUID programs don't leave memory dumps with secrets |
+| `fs.protected_*` | Block link and file tricks in shared folders such as `/tmp` |
+| `icmp_ignore_bogus_error_responses = 1` | Ignore fake network error messages |
 | `net.ipv6.conf.*.disable_ipv6 = 1` | Turn off IPv6 (only if not needed) |
 
 [↑ Contents](#contents)
