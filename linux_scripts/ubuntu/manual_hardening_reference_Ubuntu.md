@@ -194,9 +194,9 @@ sudo chage -l <user>                   # check
 Two more `login.defs` lines:
 ```
 UMASK           027
-ENCRYPT_METHOD  YESCRYPT
+ENCRYPT_METHOD  SHA512
 ```
-`UMASK 027`: new files aren't readable by other users. `ENCRYPT_METHOD`: strong password hash.
+`UMASK 027`: new files aren't readable by other users. `ENCRYPT_METHOD`: strong password hash (leave it as `YESCRYPT` if it already says that).
 
 Disable accounts 30 days after their password expires:
 
@@ -930,7 +930,7 @@ sysctl kernel.randomize_va_space net.ipv4.tcp_syncookies net.ipv4.ip_forward net
 apt list --upgradable                                    # empty
 cat /etc/apt/apt.conf.d/20auto-upgrades
 stat -c '%a %n' /etc/shadow /etc/passwd /etc/sudoers     # 640 644 440
-grep -E '^(UMASK|ENCRYPT_METHOD)' /etc/login.defs        # 027, YESCRYPT
+grep -E '^(UMASK|ENCRYPT_METHOD)' /etc/login.defs        # 027, SHA512
 sudo ufw status verbose | grep Logging                   # on
 grep -rn 'sufficient.*pam_permit' /etc/pam.d/            # nothing
 cat /etc/ld.so.preload 2>/dev/null                       # nothing
